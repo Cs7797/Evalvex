@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: evalvex-workbench
+    runtime: docker
+    plan: free
+    numInstances: 1
+    healthCheckPath: /api/health
+    envVars:
+      - key: EVALVEX_DATA_DIR
+        value: /tmp
+      - key: EVALVEX_TEMPORARY_STORAGE
+        value: "1"
+      - key: EVALVEX_OWNER_KEY
+        generateValue: true

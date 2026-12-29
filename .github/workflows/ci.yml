@@ -1,0 +1,108 @@
+name: Verify Evalvex
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements-dev.lock
+          .venv/bin/python -m pip install --no-deps -e .
+      - name: Backend behavior tests
+        run: .venv/bin/python -m pytest -q
+      - name: Install and build frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Install browser runtime
+        run: npx playwright install --with-deps chromium
+      - name: Browser workflow tests
+        run: npm run test:e2e
+
+  hosted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify hosted image and access boundary
+        shell: bash
+        run: |
+          docker build -t evalvex-hosted:ci .
+          trap 'if [ "$?" -ne 0 ]; then docker logs evalvex-hosted-ci; fi; docker rm -f evalvex-hosted-ci >/dev/null 2>&1 || true; docker volume rm evalvex-hosted-ci-data >/dev/null 2>&1 || true' EXIT
+          docker run -d --name evalvex-hosted-ci -p 127.0.0.1:8011:8011 \
+            -v evalvex-hosted-ci-data:/var/data -e PORT=8011 -e EVALVEX_DATA_DIR=/var/data \
+            -e RENDER_EXTERNAL_URL=https://evalvex.example.test \
+            -e EVALVEX_OWNER_KEY=ci-fixture-key-for-ephemeral-container-only evalvex-hosted:ci
+          curl --fail --retry 15 --retry-all-errors --retry-delay 2 \
+            -H 'Host: evalvex.example.test' http://127.0.0.1:8011/api/health
+          curl --fail -H 'Host: evalvex.example.test' http://127.0.0.1:8011/ | grep -q 'Evaluation workbench'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evalvex.example.test' http://127.0.0.1:8011/api/catalog)" = 401
+          run_id="$(python3 scripts/hosted_smoke.py)"
+          docker restart evalvex-hosted-ci
+          curl --fail --retry 15 --retry-all-errors --retry-delay 2 \
+            -H 'Host: evalvex.example.test' http://127.0.0.1:8011/api/health
+          python3 scripts/hosted_smoke.py "$run_id"
+
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Install pinned Harbor worker
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements-agent.lock
+          .venv/bin/python -m pip install --no-deps -e .
+      - name: Prepare isolated runtime images
+        run: .venv/bin/python -m evalvex.agent_runner --prepare
+      - name: Validate real terminal and browser trials
+        env:
+          EVALVEX_SANDBOX_TESTS: '1'
+        run: |
+          mkdir -p .data
+          .venv/bin/python -m pytest tests/sandbox -q --tb=short --basetemp=.data/sandbox-validation
+      - name: Report sandbox diagnostics
+        if: failure()
+        run: |
+          find .data/sandbox-validation -name runner.log -exec tail -70 {} \;
+          find .data/sandbox-validation -name trial.log -exec tail -70 {} \;
+          find .data/sandbox-validation -name collector-debug.json -exec cat {} \;
+          docker ps -a --filter label=evalvex.managed=true
+      - name: Retain task validation evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sandbox-validation
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .data/sandbox-validation/**/result.json
+            .data/sandbox-validation/**/claim.json
+            .data/sandbox-validation/**/isolation.json
+            .data/sandbox-validation/**/verification.json
+            .data/sandbox-validation/**/outcome.json
+            .data/sandbox-validation/**/final.png
+            .data/sandbox-validation/**/trace.json
+            .data/sandbox-validation/**/portable-evidence.json
